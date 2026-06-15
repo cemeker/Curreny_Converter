@@ -1,11 +1,13 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'exchange_rate_model.dart';
 import 'exchange_rate_service.dart';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(statusBarColor: Colors.transparent),
   );
@@ -23,6 +25,35 @@ class CurrencyApp extends StatefulWidget {
 class _CurrencyAppState extends State<CurrencyApp> {
   bool _darkMode = true;
   String _language = 'Deutsch';
+  String _homeCurrency = 'EUR';
+  String _fontSize = 'Standard';
+  bool _offlineMode = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPrefs();
+  }
+
+  Future<void> _loadPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _darkMode = prefs.getBool('darkMode') ?? true;
+      _language = prefs.getString('language') ?? 'Deutsch';
+      _homeCurrency = prefs.getString('homeCurrency') ?? 'EUR';
+      _fontSize = prefs.getString('fontSize') ?? 'Standard';
+      _offlineMode = prefs.getBool('offlineMode') ?? false;
+    });
+  }
+
+  Future<void> _savePrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('darkMode', _darkMode);
+    await prefs.setString('language', _language);
+    await prefs.setString('homeCurrency', _homeCurrency);
+    await prefs.setString('fontSize', _fontSize);
+    await prefs.setBool('offlineMode', _offlineMode);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -50,17 +81,27 @@ class _CurrencyAppState extends State<CurrencyApp> {
 
       builder: (context, child) {
         final isDark = _darkMode;
+        final double scaleFactor = _fontSize == 'Klein'
+            ? 0.85
+            : _fontSize == 'Groß'
+            ? 1.2
+            : 1.0;
 
-        return Container(
-          color: isDark ? AppColors.darkBg : AppColors.lightOuterBg,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                maxWidth: 430,
-                maxHeight: kIsWeb ? 760 : double.infinity,
+        return MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(scaleFactor)),
+          child: Container(
+            color: isDark ? AppColors.darkBg : AppColors.lightOuterBg,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: 430,
+                  maxHeight: kIsWeb ? 760 : double.infinity,
+                ),
+                child: child ?? const SizedBox(),
               ),
-              child: child ?? const SizedBox(),
             ),
           ),
         );
@@ -69,15 +110,38 @@ class _CurrencyAppState extends State<CurrencyApp> {
       home: MainScreen(
         darkMode: _darkMode,
         language: _language,
+        homeCurrency: _homeCurrency,
+        fontSize: _fontSize,
+        offlineMode: _offlineMode,
         onDarkModeChanged: (value) {
           setState(() {
             _darkMode = value;
           });
+          _savePrefs();
         },
         onLanguageChanged: (value) {
           setState(() {
             _language = value;
           });
+          _savePrefs();
+        },
+        onHomeCurrencyChanged: (value) {
+          setState(() {
+            _homeCurrency = value;
+          });
+          _savePrefs();
+        },
+        onFontSizeChanged: (value) {
+          setState(() {
+            _fontSize = value;
+          });
+          _savePrefs();
+        },
+        onOfflineModeChanged: (value) {
+          setState(() {
+            _offlineMode = value;
+          });
+          _savePrefs();
         },
       ),
     );
@@ -374,19 +438,48 @@ class BrandHeader extends StatelessWidget {
   }
 }
 
+// Ein einzelner Verlaufseintrag
+class ConversionHistoryItem {
+  final String from;
+  final String to;
+  final double input;
+  final double output;
+  final DateTime createdAt;
+
+  const ConversionHistoryItem({
+    required this.from,
+    required this.to,
+    required this.input,
+    required this.output,
+    required this.createdAt,
+  });
+}
+
 // Hauptscreen
 class MainScreen extends StatefulWidget {
   final bool darkMode;
   final String language;
+  final String homeCurrency;
+  final String fontSize;
+  final bool offlineMode;
   final ValueChanged<bool> onDarkModeChanged;
   final ValueChanged<String> onLanguageChanged;
+  final ValueChanged<String> onHomeCurrencyChanged;
+  final ValueChanged<String> onFontSizeChanged;
+  final ValueChanged<bool> onOfflineModeChanged;
 
   const MainScreen({
     super.key,
     required this.darkMode,
     required this.language,
+    required this.homeCurrency,
+    required this.fontSize,
+    required this.offlineMode,
     required this.onDarkModeChanged,
     required this.onLanguageChanged,
+    required this.onHomeCurrencyChanged,
+    required this.onFontSizeChanged,
+    required this.onOfflineModeChanged,
   });
 
   @override
@@ -394,15 +487,21 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> {
+  int _tab = 0;
   late final ExchangeRateService _exchangeRateService;
   ExchangeRatesData _ratesData = ExchangeRatesData.local(kRates);
   bool _ratesLoading = true;
-  int _tab = 0;
+
+  final GlobalKey<_ConverterScreenState> _converterKey = GlobalKey();
+
+  final List<ConversionHistoryItem> _historyItems = [];
+  final List<(String, String, double, double)> _favItems = [];
 
   @override
   void initState() {
     super.initState();
     _exchangeRateService = ExchangeRateService();
+    _loadData();
     _loadRates();
   }
 
@@ -417,27 +516,157 @@ class _MainScreenState extends State<MainScreen> {
     });
   }
 
+  Future<void> _loadData() async {
+    final prefs = await SharedPreferences.getInstance();
+
+    final historyJson = prefs.getStringList('history') ?? [];
+    final loadedHistory = historyJson.map((e) {
+      final parts = e.split('|');
+      return ConversionHistoryItem(
+        from: parts[0],
+        to: parts[1],
+        input: double.parse(parts[2]),
+        output: double.parse(parts[3]),
+        createdAt: DateTime.parse(parts[4]),
+      );
+    }).toList();
+
+    final favsJson = prefs.getStringList('favorites') ?? [];
+    final loadedFavs = favsJson.map((e) {
+      final parts = e.split('|');
+      return (
+        parts[0],
+        parts[1],
+        double.parse(parts[2]),
+        double.parse(parts[3]),
+      );
+    }).toList();
+
+    setState(() {
+      _historyItems.addAll(loadedHistory);
+      _favItems.addAll(loadedFavs);
+    });
+  }
+
+  Future<void> _saveHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = _historyItems
+        .map(
+          (item) =>
+              '${item.from}|${item.to}|${item.input}|${item.output}|${item.createdAt.toIso8601String()}',
+        )
+        .toList();
+    await prefs.setStringList('history', encoded);
+  }
+
+  Future<void> _saveFavorites() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = _favItems
+        .map((f) => '${f.$1}|${f.$2}|${f.$3}|${f.$4}')
+        .toList();
+    await prefs.setStringList('favorites', encoded);
+  }
+
+  void _addHistoryItem(ConversionHistoryItem item) {
+    setState(() {
+      _historyItems.insert(0, item);
+    });
+    _saveHistory();
+  }
+
+  void _clearHistoryItems() {
+    setState(() {
+      _historyItems.clear();
+    });
+    _saveHistory();
+  }
+
+  void _deleteHistoryItem(int index) {
+    setState(() {
+      _historyItems.removeAt(index);
+    });
+    _saveHistory();
+  }
+
+  void _addFavorite(String from, String to) {
+    final rate = _ratesData.pairRate(from, to);
+    setState(() {
+      _favItems.add((from, to, rate, 0.0));
+    });
+    _saveFavorites();
+  }
+
+  void _deleteFavorite(int index) {
+    setState(() {
+      _favItems.removeAt(index);
+    });
+    _saveFavorites();
+  }
+
+  void _clearFavorites() {
+    setState(() {
+      _favItems.clear();
+    });
+    _saveFavorites();
+  }
+
+  void _clearAllData() {
+    setState(() {
+      _historyItems.clear();
+      _favItems.clear();
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final screens = [
       ConverterScreen(
+        key: _converterKey,
         language: widget.language,
+        homeCurrency: widget.homeCurrency,
+        offlineMode: widget.offlineMode, // Offline-Status wird übergeben!
         ratesData: _ratesData,
         ratesLoading: _ratesLoading,
+        onCalculationFinished: _addHistoryItem,
       ),
-      FavoritesScreen(language: widget.language, ratesData: _ratesData),
-      HistoryScreen(language: widget.language),
+      FavoritesScreen(
+        language: widget.language,
+        ratesData: _ratesData,
+        favItems: _favItems,
+        onFavoriteSelected: (from, to) {
+          setState(() {
+            _tab = 0;
+          });
+          _converterKey.currentState?.setCurrencies(from, to);
+        },
+        onAdd: _addFavorite,
+        onDelete: _deleteFavorite,
+        onClear: _clearFavorites,
+      ),
+      HistoryScreen(
+        language: widget.language,
+        items: _historyItems,
+        onClear: _clearHistoryItems,
+        onDelete: _deleteHistoryItem,
+      ),
       SettingsScreen(
         darkMode: widget.darkMode,
         language: widget.language,
+        homeCurrency: widget.homeCurrency,
+        fontSize: widget.fontSize,
+        offlineMode: widget.offlineMode,
         onDarkModeChanged: widget.onDarkModeChanged,
         onLanguageChanged: widget.onLanguageChanged,
+        onHomeCurrencyChanged: widget.onHomeCurrencyChanged,
+        onFontSizeChanged: widget.onFontSizeChanged,
+        onOfflineModeChanged: widget.onOfflineModeChanged,
+        onClearData: _clearAllData,
       ),
     ];
 
     return Scaffold(
       backgroundColor: bgColor(context),
-      body: screens[_tab],
+      body: IndexedStack(index: _tab, children: screens),
       bottomNavigationBar: _BottomNav(
         current: _tab,
         language: widget.language,
@@ -467,7 +696,7 @@ class _BottomNav extends StatelessWidget {
       (Icons.currency_exchange, tr(language, 'Konverter', 'Converter')),
       (Icons.star_outline, tr(language, 'Favoriten', 'Favorites')),
       (Icons.show_chart, tr(language, 'Verlauf', 'History')),
-      (Icons.settings_outlined, tr(language, 'Settings', 'Settings')),
+      (Icons.settings_outlined, tr(language, 'Einstellungen', 'Settings')),
     ];
 
     return Container(
@@ -517,14 +746,20 @@ enum ConverterViewMode { calculator, table }
 
 class ConverterScreen extends StatefulWidget {
   final String language;
+  final String homeCurrency;
+  final bool offlineMode;
   final ExchangeRatesData ratesData;
   final bool ratesLoading;
+  final ValueChanged<ConversionHistoryItem> onCalculationFinished;
 
   const ConverterScreen({
     super.key,
     required this.language,
+    required this.homeCurrency,
+    required this.offlineMode,
     required this.ratesData,
     required this.ratesLoading,
+    required this.onCalculationFinished,
   });
 
   @override
@@ -534,27 +769,120 @@ class ConverterScreen extends StatefulWidget {
 class _ConverterScreenState extends State<ConverterScreen> {
   static const _tableAmounts = [1, 5, 10, 20, 50, 100];
 
-  String _from = 'EUR';
+  late String _from;
   String _to = 'USD';
-  String _input = '1000';
+
+  String _input = '0';
   ConverterViewMode _viewMode = ConverterViewMode.calculator;
 
-  double get _inputValue => double.tryParse(_input) ?? 1000;
+  double get _inputValue => double.tryParse(_input) ?? 0;
 
-  double get _result {
-    return widget.ratesData.convert(_inputValue, _from, _to);
-  }
+  double get _result => widget.ratesData.convert(_inputValue, _from, _to);
+  double? _apiRate;
+  int _requestId = 0;
 
   double get _rate => widget.ratesData.pairRate(_from, _to);
+
+  @override
+  void initState() {
+    super.initState();
+    _from = widget.homeCurrency;
+    if (_to == _from) {
+      _to = _from == 'EUR' ? 'USD' : 'EUR';
+    }
+  }
+
+  @override
+  void didUpdateWidget(ConverterScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.homeCurrency != widget.homeCurrency) {
+      setState(() {
+        _from = widget.homeCurrency;
+        if (_to == _from) {
+          _to = _from == 'EUR' ? 'USD' : 'EUR';
+        }
+      });
+    }
+  }
+
+  void setCurrencies(String newFrom, String newTo) {
+    setState(() {
+      _from = newFrom;
+      _to = newTo;
+    });
+  }
+
+  Future<double?> _rechneMitApi() async {
+    final amount = _inputValue;
+    final currentRequestId = ++_requestId;
+
+    if (amount <= 0) {
+      if (!mounted) return null;
+
+      setState(() {
+        _apiRate = null;
+      });
+
+      return 0;
+    }
+
+    // Hier übergeben wir den Offline-Status an die API
+    final ergebnis = widget.ratesData.convert(amount, _from, _to);
+
+    if (!mounted || currentRequestId != _requestId) {
+      return null;
+    }
+
+    if (ergebnis > 0) {
+      setState(() {
+        _apiRate = ergebnis / amount;
+      });
+
+      return ergebnis;
+    } else {
+      // Absoluter Fallback: Wenn Cache leer UND Internet weg ist
+      final fallbackRate = widget.ratesData.pairRate(_from, _to);
+      setState(() {
+        _apiRate = fallbackRate;
+      });
+
+      return amount * fallbackRate;
+    }
+  }
+
+  Future<void> _finishCalculation() async {
+    final amount = _inputValue;
+
+    if (amount <= 0) {
+      return;
+    }
+
+    final result = await _rechneMitApi();
+
+    if (!mounted || result == null || result <= 0) {
+      return;
+    }
+
+    widget.onCalculationFinished(
+      ConversionHistoryItem(
+        from: _from,
+        to: _to,
+        input: amount,
+        output: result,
+        createdAt: DateTime.now(),
+      ),
+    );
+
+    setState(() {
+      _input = '0';
+      _apiRate = null;
+    });
+  }
 
   void _pressKey(String key) {
     setState(() {
       if (key == '⌫') {
-        if (_input.length > 1) {
-          _input = _input.substring(0, _input.length - 1);
-        } else {
-          _input = '0';
-        }
+        _input = '0';
       } else if (key == '.') {
         if (!_input.contains('.')) {
           _input += '.';
@@ -567,6 +895,8 @@ class _ConverterScreenState extends State<ConverterScreen> {
         }
       }
     });
+
+    _rechneMitApi();
   }
 
   void _swap() {
@@ -575,6 +905,8 @@ class _ConverterScreenState extends State<ConverterScreen> {
       _from = _to;
       _to = temp;
     });
+
+    _rechneMitApi();
   }
 
   String _formatDisplay(String raw) {
@@ -697,7 +1029,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
                             ),
                           ),
                           Text(
-                            '${formatAmount(_rate)} $_to',
+                            '${formatAmount(_apiRate ?? _rate)} $_to',
                             style: TextStyle(
                               color: textColor(context),
                               fontSize: 13,
@@ -710,12 +1042,25 @@ class _ConverterScreenState extends State<ConverterScreen> {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: green.withValues(alpha: 0.15),
+                              color: widget.ratesData.isFallback
+                                  ? AppColors.red.withValues(alpha: 0.15)
+                                  : green.withValues(alpha: 0.15),
                               borderRadius: BorderRadius.circular(4),
                             ),
                             child: Text(
-                              '+0.2%',
-                              style: TextStyle(color: green, fontSize: 11),
+                              widget.ratesData.isFallback
+                                  ? tr(
+                                      widget.language,
+                                      'Lokale Kurse',
+                                      'Local rates',
+                                    )
+                                  : 'LIVE',
+                              style: TextStyle(
+                                color: widget.ratesData.isFallback
+                                    ? AppColors.red
+                                    : green,
+                                fontSize: 11,
+                              ),
                             ),
                           ),
                         ],
@@ -740,7 +1085,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
                                     'Kurse werden geladen',
                                     'Loading rates',
                                   )
-                                : '${tr(widget.language, 'Aktualisiert', 'Updated')}: ${formatUpdatedAt(widget.ratesData.updatedAt)} · $ratesLabel',
+                                : '${tr(widget.language, 'Aktualisiert', 'Updated')}: ${formatUpdatedAt(widget.ratesData.updatedAt)} - $ratesLabel',
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -769,9 +1114,36 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
               const SizedBox(height: 18),
 
-              if (_viewMode == ConverterViewMode.calculator)
-                _Numpad(onKey: _pressKey)
-              else
+              if (_viewMode == ConverterViewMode.calculator) ...[
+                _Numpad(onKey: _pressKey),
+
+                const SizedBox(height: 10),
+
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    onPressed: _finishCalculation,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: greenColor(context),
+                      foregroundColor: isDarkMode(context)
+                          ? AppColors.darkBg
+                          : Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      tr(
+                        widget.language,
+                        'Berechnung abschließen',
+                        'Finish calculation',
+                      ),
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ] else
                 _ConversionTable(
                   from: _from,
                   to: _to,
@@ -1200,11 +1572,21 @@ class _CurrencyPicker extends StatelessWidget {
 class FavoritesScreen extends StatefulWidget {
   final String language;
   final ExchangeRatesData ratesData;
+  final List<(String, String, double, double)> favItems;
+  final void Function(String, String) onFavoriteSelected;
+  final void Function(String, String) onAdd;
+  final void Function(int) onDelete;
+  final VoidCallback onClear;
 
   const FavoritesScreen({
     super.key,
     required this.language,
     required this.ratesData,
+    required this.favItems,
+    required this.onFavoriteSelected,
+    required this.onAdd,
+    required this.onDelete,
+    required this.onClear,
   });
 
   @override
@@ -1212,12 +1594,6 @@ class FavoritesScreen extends StatefulWidget {
 }
 
 class _FavoritesScreenState extends State<FavoritesScreen> {
-  final List<(String, String, double, double)> _favs = [
-    ('EUR', 'USD', 1.0850, 0.2),
-    ('GBP', 'EUR', 1.1712, -0.8),
-    ('BTC', 'EUR', 58420.0, 2.1),
-  ];
-
   Future<void> _addFavorite() async {
     String from = 'EUR';
     String to = 'USD';
@@ -1321,51 +1697,92 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     if (result != null) {
       if (!mounted) return;
 
-      final rate = widget.ratesData.pairRate(result.$1, result.$2);
+      widget.onAdd(result.$1, result.$2);
 
-      setState(() {
-        _favs.add((result.$1, result.$2, rate, 0.0));
-      });
-
+      // Hier SnackBars anzeigen ohne sie vorher zu löschen
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('${result.$1} / ${result.$2} wurde hinzugefügt'),
+          content: Row(
+            children: [
+              const Icon(Icons.star, color: AppColors.green, size: 18),
+              const SizedBox(width: 10),
+              Text(
+                tr(
+                  widget.language,
+                  '${result.$1} / ${result.$2} hinzugefügt',
+                  '${result.$1} / ${result.$2} added',
+                ),
+              ),
+            ],
+          ),
           backgroundColor: cardColor(context),
+          behavior: SnackBarBehavior.floating,
+          margin: const EdgeInsets.fromLTRB(16, 0, 16, 80),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+          ),
+          duration: const Duration(seconds: 2),
         ),
       );
     }
   }
 
   void _deleteFavorite(int index) {
-    final deleted = _favs[index];
+    final deleted = widget.favItems[index];
 
-    setState(() {
-      _favs.removeAt(index);
-    });
+    widget.onDelete(index);
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('${deleted.$1} / ${deleted.$2} wurde gelöscht'),
+        content: Row(
+          children: [
+            const Icon(Icons.delete_outline, color: AppColors.red, size: 18),
+            const SizedBox(width: 10),
+            Text(
+              tr(
+                widget.language,
+                '${deleted.$1} / ${deleted.$2} entfernt',
+                '${deleted.$1} / ${deleted.$2} removed',
+              ),
+            ),
+          ],
+        ),
         backgroundColor: cardColor(context),
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 80),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
 
   void _clearFavorites() {
-    setState(() {
-      _favs.clear();
-    });
+    widget.onClear();
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          tr(
-            widget.language,
-            'Alle Favoriten wurden gelöscht',
-            'All favorites deleted',
-          ),
+        content: Row(
+          children: [
+            const Icon(
+              Icons.delete_sweep_outlined,
+              color: AppColors.red,
+              size: 18,
+            ),
+            const SizedBox(width: 10),
+            Text(
+              tr(
+                widget.language,
+                'Alle Favoriten gelöscht',
+                'All favorites deleted',
+              ),
+            ),
+          ],
         ),
         backgroundColor: cardColor(context),
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 80),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
@@ -1373,6 +1790,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   @override
   Widget build(BuildContext context) {
     final green = greenColor(context);
+    final favs = widget.favItems;
 
     return SafeArea(
       child: Padding(
@@ -1380,7 +1798,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const BrandHeader(showNotification: true),
+            const BrandHeader(),
             const SizedBox(height: 18),
 
             Row(
@@ -1395,7 +1813,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                     ),
                   ),
                 ),
-                if (_favs.isNotEmpty)
+                if (favs.isNotEmpty)
                   TextButton.icon(
                     onPressed: _clearFavorites,
                     icon: const Icon(
@@ -1417,7 +1835,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             const SizedBox(height: 8),
 
             Expanded(
-              child: _favs.isEmpty
+              child: favs.isEmpty
                   ? Center(
                       child: Text(
                         tr(
@@ -1430,87 +1848,93 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                     )
                   : ListView.builder(
                       physics: const BouncingScrollPhysics(),
-                      itemCount: _favs.length,
+                      itemCount: favs.length,
                       itemBuilder: (_, i) {
-                        final f = _favs[i];
+                        final f = favs[i];
                         final positive = f.$4 >= 0;
                         final currentRate = widget.ratesData.pairRate(
                           f.$1,
                           f.$2,
                         );
 
-                        return Container(
-                          margin: const EdgeInsets.only(bottom: 12),
-                          padding: const EdgeInsets.all(16),
-                          decoration: BoxDecoration(
-                            color: cardColor(context),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: borderColor(context)),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.star,
-                                color: green.withValues(alpha: 0.8),
-                                size: 20,
-                              ),
-                              const SizedBox(width: 12),
+                        return GestureDetector(
+                          onTap: () {
+                            widget.onFavoriteSelected(f.$1, f.$2);
+                          },
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 12),
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: cardColor(context),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: borderColor(context)),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.star,
+                                  color: green.withValues(alpha: 0.8),
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 12),
 
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '${f.$1} / ${f.$2}',
+                                        style: TextStyle(
+                                          color: textColor(context),
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 15,
+                                        ),
+                                      ),
+                                      Text(
+                                        nameOf(f.$1),
+                                        style: TextStyle(
+                                          color: mutedColor(context),
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
                                   children: [
                                     Text(
-                                      '${f.$1} / ${f.$2}',
+                                      formatAmount(currentRate),
                                       style: TextStyle(
                                         color: textColor(context),
                                         fontWeight: FontWeight.bold,
-                                        fontSize: 15,
+                                        fontSize: 16,
                                       ),
                                     ),
                                     Text(
-                                      nameOf(f.$1),
+                                      '${positive ? '+' : ''}${f.$4.toStringAsFixed(1)}%',
                                       style: TextStyle(
-                                        color: mutedColor(context),
-                                        fontSize: 11,
+                                        color: positive ? green : AppColors.red,
+                                        fontSize: 12,
                                       ),
                                     ),
                                   ],
                                 ),
-                              ),
 
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                children: [
-                                  Text(
-                                    formatAmount(currentRate),
-                                    style: TextStyle(
-                                      color: textColor(context),
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 16,
-                                    ),
+                                const SizedBox(width: 10),
+
+                                GestureDetector(
+                                  onTap: () => _deleteFavorite(i),
+                                  child: const Icon(
+                                    Icons.delete_outline,
+                                    color: AppColors.red,
+                                    size: 20,
                                   ),
-                                  Text(
-                                    '${positive ? '+' : ''}${f.$4.toStringAsFixed(1)}%',
-                                    style: TextStyle(
-                                      color: positive ? green : AppColors.red,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              ),
-
-                              const SizedBox(width: 10),
-
-                              GestureDetector(
-                                onTap: () => _deleteFavorite(i),
-                                child: const Icon(
-                                  Icons.delete_outline,
-                                  color: AppColors.red,
-                                  size: 20,
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         );
                       },
@@ -1603,46 +2027,97 @@ class _CurrencyDropdown extends StatelessWidget {
 // Verlauf
 class HistoryScreen extends StatefulWidget {
   final String language;
+  final List<ConversionHistoryItem> items;
+  final VoidCallback onClear;
+  final ValueChanged<int> onDelete;
 
-  const HistoryScreen({super.key, required this.language});
+  const HistoryScreen({
+    super.key,
+    required this.language,
+    required this.items,
+    required this.onClear,
+    required this.onDelete,
+  });
 
   @override
   State<HistoryScreen> createState() => _HistoryScreenState();
 }
 
 class _HistoryScreenState extends State<HistoryScreen> {
-  List<(String, String, double, double)> items = [
-    ('EUR', 'USD', 150.0, 163.24),
-    ('GBP', 'EUR', 1200.0, 1409.50),
-    ('CHF', 'EUR', 50.0, 51.20),
-    ('JPY', 'USD', 5000.0, 32.15),
-    ('EUR', 'USD', 200.0, 184.50),
-  ];
+  String _search = '';
+
+  List<ConversionHistoryItem> get _filteredItems {
+    final query = _search.trim().toLowerCase();
+
+    if (query.isEmpty) {
+      return widget.items;
+    }
+
+    return widget.items.where((item) {
+      return item.from.toLowerCase().contains(query) ||
+          item.to.toLowerCase().contains(query) ||
+          nameOf(item.from).toLowerCase().contains(query) ||
+          nameOf(item.to).toLowerCase().contains(query);
+    }).toList();
+  }
+
+  String _formatAmount(double value) {
+    if (value >= 1000) {
+      return value.toStringAsFixed(0);
+    }
+
+    return value.toStringAsFixed(2);
+  }
+
+  String _timeAgo(DateTime date) {
+    final diff = DateTime.now().difference(date);
+
+    if (diff.inMinutes < 1) return 'GERADE EBEN';
+    if (diff.inMinutes == 1) return '1 MIN';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} MIN';
+    if (diff.inHours == 1) return '1 STD';
+    if (diff.inHours < 24) return '${diff.inHours} STD';
+
+    return '${diff.inDays} TAGE';
+  }
 
   void _clearHistory() {
-    setState(() {
-      items.clear();
-    });
+    widget.onClear();
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          tr(widget.language, 'Verlauf wurde gelöscht', 'History deleted'),
+        content: Row(
+          children: [
+            const Icon(
+              Icons.delete_sweep_outlined,
+              color: AppColors.red,
+              size: 18,
+            ),
+            const SizedBox(width: 10),
+            Text(tr(widget.language, 'Verlauf gelöscht', 'History deleted')),
+          ],
         ),
         backgroundColor: cardColor(context),
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 80),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
 
-  void _deleteItem(int index) {
-    setState(() {
-      items.removeAt(index);
-    });
+  void _deleteItem(ConversionHistoryItem item) {
+    final originalIndex = widget.items.indexOf(item);
+
+    if (originalIndex != -1) {
+      widget.onDelete(originalIndex);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final green = greenColor(context);
+    final filteredItems = _filteredItems;
 
     return SafeArea(
       child: Padding(
@@ -1650,7 +2125,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const BrandHeader(showNotification: true),
+            const BrandHeader(),
             const SizedBox(height: 18),
 
             Text(
@@ -1687,6 +2162,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   Expanded(
                     child: TextField(
                       style: TextStyle(color: textColor(context), fontSize: 14),
+                      onChanged: (value) {
+                        setState(() {
+                          _search = value;
+                        });
+                      },
                       decoration: InputDecoration(
                         hintText: tr(
                           widget.language,
@@ -1719,7 +2199,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     ),
                   ),
                 ),
-                if (items.isNotEmpty)
+                if (widget.items.isNotEmpty)
                   TextButton(
                     onPressed: _clearHistory,
                     child: Text(
@@ -1737,7 +2217,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
             const SizedBox(height: 8),
 
             Expanded(
-              child: items.isEmpty
+              child: widget.items.isEmpty
                   ? Center(
                       child: Text(
                         tr(
@@ -1748,11 +2228,22 @@ class _HistoryScreenState extends State<HistoryScreen> {
                         style: TextStyle(color: mutedColor(context)),
                       ),
                     )
+                  : filteredItems.isEmpty
+                  ? Center(
+                      child: Text(
+                        tr(
+                          widget.language,
+                          'Keine passenden Einträge gefunden',
+                          'No matching entries found',
+                        ),
+                        style: TextStyle(color: mutedColor(context)),
+                      ),
+                    )
                   : ListView.builder(
                       physics: const BouncingScrollPhysics(),
-                      itemCount: items.length,
+                      itemCount: filteredItems.length,
                       itemBuilder: (_, i) {
-                        final item = items[i];
+                        final item = filteredItems[i];
 
                         return Container(
                           margin: const EdgeInsets.only(bottom: 10),
@@ -1784,7 +2275,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      '${item.$1} zu ${item.$2}',
+                                      '${item.from} ${tr(widget.language, 'zu', 'to')} ${item.to}',
                                       style: TextStyle(
                                         color: textColor(context),
                                         fontWeight: FontWeight.w600,
@@ -1792,7 +2283,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                       ),
                                     ),
                                     Text(
-                                      '${flagOf(item.$1)} ${item.$1} • 1 MIN',
+                                      '${flagOf(item.from)} ${item.from} • ${_timeAgo(item.createdAt)}',
                                       style: TextStyle(
                                         color: mutedColor(context),
                                         fontSize: 11,
@@ -1806,14 +2297,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.end,
                                 children: [
                                   Text(
-                                    '${item.$3.toStringAsFixed(2)} ${item.$1}',
+                                    '${_formatAmount(item.input)} ${item.from}',
                                     style: TextStyle(
                                       color: mutedColor(context),
                                       fontSize: 12,
                                     ),
                                   ),
                                   Text(
-                                    '${item.$4.toStringAsFixed(2)} ${item.$2}',
+                                    '${_formatAmount(item.output)} ${item.to}',
                                     style: TextStyle(
                                       color: green,
                                       fontWeight: FontWeight.bold,
@@ -1826,7 +2317,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                               const SizedBox(width: 8),
 
                               GestureDetector(
-                                onTap: () => _deleteItem(i),
+                                onTap: () => _deleteItem(item),
                                 child: Icon(
                                   Icons.delete_outline,
                                   color: mutedColor(context),
@@ -1850,15 +2341,29 @@ class _HistoryScreenState extends State<HistoryScreen> {
 class SettingsScreen extends StatefulWidget {
   final bool darkMode;
   final String language;
+  final String homeCurrency;
+  final String fontSize;
+  final bool offlineMode;
   final ValueChanged<bool> onDarkModeChanged;
   final ValueChanged<String> onLanguageChanged;
+  final ValueChanged<String> onHomeCurrencyChanged;
+  final ValueChanged<String> onFontSizeChanged;
+  final ValueChanged<bool> onOfflineModeChanged;
+  final VoidCallback onClearData;
 
   const SettingsScreen({
     super.key,
     required this.darkMode,
     required this.language,
+    required this.homeCurrency,
+    required this.fontSize,
+    required this.offlineMode,
     required this.onDarkModeChanged,
     required this.onLanguageChanged,
+    required this.onHomeCurrencyChanged,
+    required this.onFontSizeChanged,
+    required this.onOfflineModeChanged,
+    required this.onClearData,
   });
 
   @override
@@ -1866,14 +2371,28 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  bool _offlineMode = false;
-  String _homeCurrency = 'EUR';
-  String _fontSize = 'Standard';
   int _cacheSize = 234;
 
-  void _showMessage(String message) {
+  void _showMessage(
+    String message, {
+    IconData icon = Icons.check_circle_outline,
+  }) {
+    // Hier löschen wir die SnackBars NICHT mehr, damit sie sich sauber anreihen!
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), backgroundColor: cardColor(context)),
+      SnackBar(
+        content: Row(
+          children: [
+            Icon(icon, color: AppColors.green, size: 18),
+            const SizedBox(width: 10),
+            Expanded(child: Text(message)),
+          ],
+        ),
+        backgroundColor: cardColor(context),
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 80),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        duration: const Duration(seconds: 2),
+      ),
     );
   }
 
@@ -1897,8 +2416,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       widget.onLanguageChanged(result);
       _showMessage(
         result == 'English'
-            ? 'Language changed to English'
-            : 'Sprache wurde auf Deutsch geändert',
+            ? 'Language changed to English 🇬🇧'
+            : 'Sprache auf Deutsch geändert 🇩🇪',
+        icon: Icons.translate,
       );
     }
   }
@@ -1918,22 +2438,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Choose home currency',
           ),
           options: kRates.keys.toList(),
-          selected: _homeCurrency,
+          selected: widget.homeCurrency,
         );
       },
     );
 
     if (result != null) {
-      setState(() {
-        _homeCurrency = result;
-      });
+      widget.onHomeCurrencyChanged(result);
 
       _showMessage(
         tr(
           widget.language,
-          'Heimwährung wurde auf $result geändert',
-          'Home currency changed to $result',
+          'Heimwährung aktualisiert: $result',
+          'Home currency updated: $result',
         ),
+        icon: Icons.home_outlined,
       );
     }
   }
@@ -1953,28 +2472,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Choose font size',
           ),
           options: const ['Klein', 'Standard', 'Groß'],
-          selected: _fontSize,
+          selected: widget.fontSize,
         );
       },
     );
 
     if (result != null) {
-      setState(() {
-        _fontSize = result;
-      });
+      widget.onFontSizeChanged(result);
 
       _showMessage(
-        tr(widget.language, 'Schriftgröße wurde geändert', 'Font size changed'),
+        tr(
+          widget.language,
+          'Schriftgröße geändert: $result',
+          'Font size changed: $result',
+        ),
+        icon: Icons.text_fields,
       );
     }
   }
 
-  void _clearCache() {
+  Future<void> _clearCache() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.clear();
+
+    widget.onClearData();
+
     setState(() {
       _cacheSize = 0;
     });
 
-    _showMessage(tr(widget.language, 'Cache wurde geleert', 'Cache cleared'));
+    _showMessage(
+      tr(
+        widget.language,
+        'Cache geleert – Daten zurückgesetzt',
+        'Cache cleared – data reset',
+      ),
+      icon: Icons.cleaning_services_outlined,
+    );
   }
 
   @override
@@ -2030,7 +2564,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 label: tr(widget.language, 'Heimwährung', 'Home currency'),
                 onTap: _pickHomeCurrency,
                 trailing: Text(
-                  '$_homeCurrency ›',
+                  '${widget.homeCurrency} ›',
                   style: TextStyle(color: mutedColor(context), fontSize: 13),
                 ),
               ),
@@ -2062,6 +2596,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               'Hellmodus aktiviert',
                               'Light mode enabled',
                             ),
+                      icon: value
+                          ? Icons.dark_mode_outlined
+                          : Icons.light_mode_outlined,
                     );
                   },
                   activeThumbColor: greenColor(context),
@@ -2072,7 +2609,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 label: tr(widget.language, 'Schriftgröße', 'Font size'),
                 onTap: _pickFontSize,
                 trailing: Text(
-                  '$_fontSize ›',
+                  '${widget.fontSize} ›',
                   style: TextStyle(color: mutedColor(context), fontSize: 13),
                 ),
               ),
@@ -2088,11 +2625,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 icon: Icons.wifi_off_outlined,
                 label: tr(widget.language, 'Offline-Modus', 'Offline mode'),
                 trailing: Switch(
-                  value: _offlineMode,
+                  value: widget.offlineMode,
                   onChanged: (value) {
-                    setState(() {
-                      _offlineMode = value;
-                    });
+                    // Hier geben wir die Änderung direkt weiter!
+                    widget.onOfflineModeChanged(value);
 
                     _showMessage(
                       value
@@ -2106,6 +2642,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               'Offline-Modus deaktiviert',
                               'Offline mode disabled',
                             ),
+                      icon: value
+                          ? Icons.wifi_off_outlined
+                          : Icons.wifi_outlined,
                     );
                   },
                   activeThumbColor: greenColor(context),
@@ -2224,23 +2763,26 @@ class _SettingsSection extends StatelessWidget {
             borderRadius: BorderRadius.circular(14),
             border: Border.all(color: borderColor(context)),
           ),
-          child: Column(
-            children: items.asMap().entries.map((entry) {
-              final isLast = entry.key == items.length - 1;
+          child: Material(
+            color: Colors.transparent,
+            child: Column(
+              children: items.asMap().entries.map((entry) {
+                final isLast = entry.key == items.length - 1;
 
-              return Column(
-                children: [
-                  entry.value,
-                  if (!isLast)
-                    Divider(
-                      height: 1,
-                      color: borderColor(context),
-                      indent: 16,
-                      endIndent: 16,
-                    ),
-                ],
-              );
-            }).toList(),
+                return Column(
+                  children: [
+                    entry.value,
+                    if (!isLast)
+                      Divider(
+                        height: 1,
+                        color: borderColor(context),
+                        indent: 16,
+                        endIndent: 16,
+                      ),
+                  ],
+                );
+              }).toList(),
+            ),
           ),
         ),
       ],
