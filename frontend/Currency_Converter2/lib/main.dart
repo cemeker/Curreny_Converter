@@ -2,6 +2,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'exchange_rate_model.dart';
+import 'exchange_rate_service.dart';
+
 void main() {
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(statusBarColor: Colors.transparent),
@@ -116,7 +119,9 @@ Color cardColor(BuildContext context) {
 }
 
 Color cardLightColor(BuildContext context) {
-  return isDarkMode(context) ? AppColors.darkCardLight : AppColors.lightCardLight;
+  return isDarkMode(context)
+      ? AppColors.darkCardLight
+      : AppColors.lightCardLight;
 }
 
 Color textColor(BuildContext context) {
@@ -124,7 +129,9 @@ Color textColor(BuildContext context) {
 }
 
 Color mutedColor(BuildContext context) {
-  return isDarkMode(context) ? AppColors.darkTextMuted : AppColors.lightTextMuted;
+  return isDarkMode(context)
+      ? AppColors.darkTextMuted
+      : AppColors.lightTextMuted;
 }
 
 Color borderColor(BuildContext context) {
@@ -301,14 +308,30 @@ String tr(String language, String de, String en) {
   return language == 'English' ? en : de;
 }
 
+String formatAmount(double value) {
+  if (value == 0) return '0.00';
+  if (value.abs() >= 1000) return value.toStringAsFixed(0);
+  if (value.abs() >= 1) return value.toStringAsFixed(2);
+  if (value.abs() >= 0.01) return value.toStringAsFixed(4);
+  return value.toStringAsFixed(8);
+}
+
+String formatUpdatedAt(DateTime dateTime) {
+  final local = dateTime.toLocal();
+  final day = local.day.toString().padLeft(2, '0');
+  final month = local.month.toString().padLeft(2, '0');
+  final year = local.year.toString();
+  final hour = local.hour.toString().padLeft(2, '0');
+  final minute = local.minute.toString().padLeft(2, '0');
+
+  return '$day.$month.$year $hour:$minute';
+}
+
 // Header
 class BrandHeader extends StatelessWidget {
   final bool showNotification;
 
-  const BrandHeader({
-    super.key,
-    this.showNotification = false,
-  });
+  const BrandHeader({super.key, this.showNotification = false});
 
   @override
   Widget build(BuildContext context) {
@@ -320,15 +343,11 @@ class BrandHeader extends StatelessWidget {
           width: 34,
           height: 34,
           decoration: BoxDecoration(
-            color: green.withOpacity(0.13),
+            color: green.withValues(alpha: 0.13),
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: green.withOpacity(0.35)),
+            border: Border.all(color: green.withValues(alpha: 0.35)),
           ),
-          child: Icon(
-            Icons.currency_exchange,
-            color: green,
-            size: 19,
-          ),
+          child: Icon(Icons.currency_exchange, color: green, size: 19),
         ),
         const SizedBox(width: 10),
         Expanded(
@@ -375,13 +394,38 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> {
+  late final ExchangeRateService _exchangeRateService;
+  ExchangeRatesData _ratesData = ExchangeRatesData.local(kRates);
+  bool _ratesLoading = true;
   int _tab = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _exchangeRateService = ExchangeRateService();
+    _loadRates();
+  }
+
+  Future<void> _loadRates() async {
+    final ratesData = await _exchangeRateService.fetchRates(kRates);
+
+    if (!mounted) return;
+
+    setState(() {
+      _ratesData = ratesData;
+      _ratesLoading = false;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final screens = [
-      ConverterScreen(language: widget.language),
-      FavoritesScreen(language: widget.language),
+      ConverterScreen(
+        language: widget.language,
+        ratesData: _ratesData,
+        ratesLoading: _ratesLoading,
+      ),
+      FavoritesScreen(language: widget.language, ratesData: _ratesData),
       HistoryScreen(language: widget.language),
       SettingsScreen(
         darkMode: widget.darkMode,
@@ -469,12 +513,18 @@ class _BottomNav extends StatelessWidget {
 }
 
 // Konverter
+enum ConverterViewMode { calculator, table }
+
 class ConverterScreen extends StatefulWidget {
   final String language;
+  final ExchangeRatesData ratesData;
+  final bool ratesLoading;
 
   const ConverterScreen({
     super.key,
     required this.language,
+    required this.ratesData,
+    required this.ratesLoading,
   });
 
   @override
@@ -482,18 +532,20 @@ class ConverterScreen extends StatefulWidget {
 }
 
 class _ConverterScreenState extends State<ConverterScreen> {
+  static const _tableAmounts = [1, 5, 10, 20, 50, 100];
+
   String _from = 'EUR';
   String _to = 'USD';
   String _input = '1000';
+  ConverterViewMode _viewMode = ConverterViewMode.calculator;
 
   double get _inputValue => double.tryParse(_input) ?? 1000;
 
   double get _result {
-    final inEur = _inputValue / kRates[_from]!;
-    return inEur * kRates[_to]!;
+    return widget.ratesData.convert(_inputValue, _from, _to);
   }
 
-  double get _rate => kRates[_to]! / kRates[_from]!;
+  double get _rate => widget.ratesData.pairRate(_from, _to);
 
   void _pressKey(String key) {
     setState(() {
@@ -550,6 +602,11 @@ class _ConverterScreenState extends State<ConverterScreen> {
   @override
   Widget build(BuildContext context) {
     final green = greenColor(context);
+    final ratesLabel = widget.ratesData.isFallback
+        ? tr(widget.language, 'Lokale Kurse', 'Local rates')
+        : widget.ratesData.hasLocalFallbackValues
+        ? tr(widget.language, 'API + lokale Kurse', 'API + local rates')
+        : widget.ratesData.source;
 
     return SafeArea(
       child: SingleChildScrollView(
@@ -588,9 +645,11 @@ class _ConverterScreenState extends State<ConverterScreen> {
                             margin: const EdgeInsets.symmetric(horizontal: 12),
                             padding: const EdgeInsets.all(9),
                             decoration: BoxDecoration(
-                              color: green.withOpacity(0.12),
+                              color: green.withValues(alpha: 0.12),
                               borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: green.withOpacity(0.35)),
+                              border: Border.all(
+                                color: green.withValues(alpha: 0.35),
+                              ),
                             ),
                             child: Icon(
                               Icons.swap_vert,
@@ -607,7 +666,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
                     _CurrencyRow(
                       currency: _to,
-                      amount: _result.toStringAsFixed(2),
+                      amount: formatAmount(_result),
                       isFrom: false,
                       onTap: () => _pickCurrency(false),
                     ),
@@ -638,7 +697,7 @@ class _ConverterScreenState extends State<ConverterScreen> {
                             ),
                           ),
                           Text(
-                            '${_rate.toStringAsFixed(4)} $_to',
+                            '${formatAmount(_rate)} $_to',
                             style: TextStyle(
                               color: textColor(context),
                               fontSize: 13,
@@ -651,19 +710,58 @@ class _ConverterScreenState extends State<ConverterScreen> {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: green.withOpacity(0.15),
+                              color: green.withValues(alpha: 0.15),
                               borderRadius: BorderRadius.circular(4),
                             ),
                             child: Text(
                               '+0.2%',
-                              style: TextStyle(
-                                color: green,
-                                fontSize: 11,
-                              ),
+                              style: TextStyle(color: green, fontSize: 11),
                             ),
                           ),
                         ],
                       ),
+                    ),
+
+                    const SizedBox(height: 10),
+
+                    Row(
+                      children: [
+                        Icon(
+                          widget.ratesLoading ? Icons.sync : Icons.access_time,
+                          color: mutedColor(context),
+                          size: 15,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            widget.ratesLoading
+                                ? tr(
+                                    widget.language,
+                                    'Kurse werden geladen',
+                                    'Loading rates',
+                                  )
+                                : '${tr(widget.language, 'Aktualisiert', 'Updated')}: ${formatUpdatedAt(widget.ratesData.updatedAt)} · $ratesLabel',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: mutedColor(context),
+                              fontSize: 11,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 14),
+
+                    _ConverterModeSwitch(
+                      language: widget.language,
+                      value: _viewMode,
+                      onChanged: (value) {
+                        setState(() {
+                          _viewMode = value;
+                        });
+                      },
                     ),
                   ],
                 ),
@@ -671,7 +769,15 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
               const SizedBox(height: 18),
 
-              _Numpad(onKey: _pressKey),
+              if (_viewMode == ConverterViewMode.calculator)
+                _Numpad(onKey: _pressKey)
+              else
+                _ConversionTable(
+                  from: _from,
+                  to: _to,
+                  amounts: _tableAmounts,
+                  ratesData: widget.ratesData,
+                ),
             ],
           ),
         ),
@@ -687,7 +793,10 @@ class _ConverterScreenState extends State<ConverterScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (_) {
-        return _CurrencyPicker(selected: isFrom ? _from : _to);
+        return _CurrencyPicker(
+          selected: isFrom ? _from : _to,
+          currencies: widget.ratesData.rates.keys.toList(),
+        );
       },
     );
 
@@ -734,10 +843,7 @@ class _CurrencyRow extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  flagOf(currency),
-                  style: const TextStyle(fontSize: 18),
-                ),
+                Text(flagOf(currency), style: const TextStyle(fontSize: 18)),
                 const SizedBox(width: 7),
                 Text(
                   currency,
@@ -782,10 +888,7 @@ class _CurrencyRow extends StatelessWidget {
                 nameOf(currency),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: mutedColor(context),
-                  fontSize: 11,
-                ),
+                style: TextStyle(color: mutedColor(context), fontSize: 11),
               ),
             ],
           ),
@@ -798,9 +901,7 @@ class _CurrencyRow extends StatelessWidget {
 class _Numpad extends StatelessWidget {
   final ValueChanged<String> onKey;
 
-  const _Numpad({
-    required this.onKey,
-  });
+  const _Numpad({required this.onKey});
 
   @override
   Widget build(BuildContext context) {
@@ -826,19 +927,19 @@ class _Numpad extends StatelessWidget {
                   margin: const EdgeInsets.all(4),
                   height: 52,
                   decoration: BoxDecoration(
-                    color: isDelete ? green.withOpacity(0.12) : cardColor(context),
+                    color: isDelete
+                        ? green.withValues(alpha: 0.12)
+                        : cardColor(context),
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
-                      color: isDelete ? green.withOpacity(0.35) : borderColor(context),
+                      color: isDelete
+                          ? green.withValues(alpha: 0.35)
+                          : borderColor(context),
                     ),
                   ),
                   child: Center(
                     child: isDelete
-                        ? Icon(
-                            Icons.backspace_outlined,
-                            color: green,
-                            size: 20,
-                          )
+                        ? Icon(Icons.backspace_outlined, color: green, size: 20)
                         : Text(
                             key,
                             style: TextStyle(
@@ -858,12 +959,180 @@ class _Numpad extends StatelessWidget {
   }
 }
 
+class _ConverterModeSwitch extends StatelessWidget {
+  final String language;
+  final ConverterViewMode value;
+  final ValueChanged<ConverterViewMode> onChanged;
+
+  const _ConverterModeSwitch({
+    required this.language,
+    required this.value,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final green = greenColor(context);
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: bgColor(context),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          _ModeButton(
+            label: tr(language, 'Rechner', 'Calculator'),
+            icon: Icons.calculate_outlined,
+            active: value == ConverterViewMode.calculator,
+            activeColor: green,
+            onTap: () => onChanged(ConverterViewMode.calculator),
+          ),
+          _ModeButton(
+            label: tr(language, 'Tabelle', 'Table'),
+            icon: Icons.table_chart_outlined,
+            active: value == ConverterViewMode.table,
+            activeColor: green,
+            onTap: () => onChanged(ConverterViewMode.table),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModeButton extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool active;
+  final Color activeColor;
+  final VoidCallback onTap;
+
+  const _ModeButton({
+    required this.label,
+    required this.icon,
+    required this.active,
+    required this.activeColor,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: GestureDetector(
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: active ? cardColor(context) : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
+            border: active ? Border.all(color: borderColor(context)) : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                color: active ? activeColor : mutedColor(context),
+                size: 17,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? textColor(context) : mutedColor(context),
+                  fontSize: 13,
+                  fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ConversionTable extends StatelessWidget {
+  final String from;
+  final String to;
+  final List<int> amounts;
+  final ExchangeRatesData ratesData;
+
+  const _ConversionTable({
+    required this.from,
+    required this.to,
+    required this.amounts,
+    required this.ratesData,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: cardColor(context),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: borderColor(context)),
+      ),
+      child: Column(
+        children: amounts.asMap().entries.map((entry) {
+          final isLast = entry.key == amounts.length - 1;
+          final amount = entry.value.toDouble();
+          final result = ratesData.convert(amount, from, to);
+
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 13,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${entry.value} $from',
+                        style: TextStyle(
+                          color: textColor(context),
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '${formatAmount(result)} $to',
+                      style: TextStyle(
+                        color: greenColor(context),
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (!isLast)
+                Divider(
+                  height: 1,
+                  color: borderColor(context),
+                  indent: 16,
+                  endIndent: 16,
+                ),
+            ],
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
 class _CurrencyPicker extends StatelessWidget {
   final String selected;
+  final List<String> currencies;
 
-  const _CurrencyPicker({
-    required this.selected,
-  });
+  const _CurrencyPicker({required this.selected, required this.currencies});
 
   @override
   Widget build(BuildContext context) {
@@ -894,7 +1163,7 @@ class _CurrencyPicker extends StatelessWidget {
           Expanded(
             child: ListView(
               physics: const BouncingScrollPhysics(),
-              children: kRates.keys.map((currency) {
+              children: currencies.map((currency) {
                 final selectedCurrency = currency == selected;
 
                 return ListTile(
@@ -911,10 +1180,7 @@ class _CurrencyPicker extends StatelessWidget {
                   ),
                   subtitle: Text(
                     nameOf(currency),
-                    style: TextStyle(
-                      color: mutedColor(context),
-                      fontSize: 12,
-                    ),
+                    style: TextStyle(color: mutedColor(context), fontSize: 12),
                   ),
                   trailing: selectedCurrency
                       ? Icon(Icons.check_circle, color: green)
@@ -933,10 +1199,12 @@ class _CurrencyPicker extends StatelessWidget {
 // Favoriten
 class FavoritesScreen extends StatefulWidget {
   final String language;
+  final ExchangeRatesData ratesData;
 
   const FavoritesScreen({
     super.key,
     required this.language,
+    required this.ratesData,
   });
 
   @override
@@ -981,7 +1249,11 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                     const SizedBox(height: 18),
 
                     Text(
-                      tr(widget.language, 'Währungspaar hinzufügen', 'Add currency pair'),
+                      tr(
+                        widget.language,
+                        'Währungspaar hinzufügen',
+                        'Add currency pair',
+                      ),
                       style: TextStyle(
                         color: textColor(context),
                         fontSize: 18,
@@ -994,6 +1266,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                     _CurrencyDropdown(
                       label: tr(widget.language, 'Von', 'From'),
                       value: from,
+                      currencies: widget.ratesData.rates.keys.toList(),
                       onChanged: (value) {
                         setModalState(() {
                           from = value;
@@ -1006,6 +1279,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                     _CurrencyDropdown(
                       label: tr(widget.language, 'Nach', 'To'),
                       value: to,
+                      currencies: widget.ratesData.rates.keys.toList(),
                       onChanged: (value) {
                         setModalState(() {
                           to = value;
@@ -1045,7 +1319,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     );
 
     if (result != null) {
-      final rate = kRates[result.$2]! / kRates[result.$1]!;
+      if (!mounted) return;
+
+      final rate = widget.ratesData.pairRate(result.$1, result.$2);
 
       setState(() {
         _favs.add((result.$1, result.$2, rate, 0.0));
@@ -1082,7 +1358,13 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(tr(widget.language, 'Alle Favoriten wurden gelöscht', 'All favorites deleted')),
+        content: Text(
+          tr(
+            widget.language,
+            'Alle Favoriten wurden gelöscht',
+            'All favorites deleted',
+          ),
+        ),
         backgroundColor: cardColor(context),
       ),
     );
@@ -1138,7 +1420,11 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
               child: _favs.isEmpty
                   ? Center(
                       child: Text(
-                        tr(widget.language, 'Keine Favoriten vorhanden', 'No favorites yet'),
+                        tr(
+                          widget.language,
+                          'Keine Favoriten vorhanden',
+                          'No favorites yet',
+                        ),
                         style: TextStyle(color: mutedColor(context)),
                       ),
                     )
@@ -1148,6 +1434,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                       itemBuilder: (_, i) {
                         final f = _favs[i];
                         final positive = f.$4 >= 0;
+                        final currentRate = widget.ratesData.pairRate(
+                          f.$1,
+                          f.$2,
+                        );
 
                         return Container(
                           margin: const EdgeInsets.only(bottom: 12),
@@ -1161,7 +1451,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                             children: [
                               Icon(
                                 Icons.star,
-                                color: green.withOpacity(0.8),
+                                color: green.withValues(alpha: 0.8),
                                 size: 20,
                               ),
                               const SizedBox(width: 12),
@@ -1193,9 +1483,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.end,
                                 children: [
                                   Text(
-                                    f.$3 > 1000
-                                        ? f.$3.toStringAsFixed(0)
-                                        : f.$3.toStringAsFixed(4),
+                                    formatAmount(currentRate),
                                     style: TextStyle(
                                       color: textColor(context),
                                       fontWeight: FontWeight.bold,
@@ -1235,9 +1523,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                 margin: const EdgeInsets.only(bottom: 14),
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: green.withOpacity(0.06),
+                  color: green.withValues(alpha: 0.06),
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: green.withOpacity(0.25)),
+                  border: Border.all(color: green.withValues(alpha: 0.25)),
                 ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -1245,9 +1533,13 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                     Icon(Icons.add_circle_outline, color: green),
                     const SizedBox(width: 8),
                     Text(
-                      tr(widget.language, 'Währungspaar hinzufügen', 'Add currency pair'),
+                      tr(
+                        widget.language,
+                        'Währungspaar hinzufügen',
+                        'Add currency pair',
+                      ),
                       style: TextStyle(
-                        color: green.withOpacity(0.9),
+                        color: green.withValues(alpha: 0.9),
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -1265,18 +1557,20 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 class _CurrencyDropdown extends StatelessWidget {
   final String label;
   final String value;
+  final List<String> currencies;
   final ValueChanged<String> onChanged;
 
   const _CurrencyDropdown({
     required this.label,
     required this.value,
+    required this.currencies,
     required this.onChanged,
   });
 
   @override
   Widget build(BuildContext context) {
     return DropdownButtonFormField<String>(
-      value: value,
+      initialValue: value,
       dropdownColor: cardColor(context),
       decoration: InputDecoration(
         labelText: label,
@@ -1288,7 +1582,7 @@ class _CurrencyDropdown extends StatelessWidget {
           borderSide: BorderSide(color: greenColor(context)),
         ),
       ),
-      items: kRates.keys.map((currency) {
+      items: currencies.map((currency) {
         return DropdownMenuItem(
           value: currency,
           child: Text(
@@ -1310,10 +1604,7 @@ class _CurrencyDropdown extends StatelessWidget {
 class HistoryScreen extends StatefulWidget {
   final String language;
 
-  const HistoryScreen({
-    super.key,
-    required this.language,
-  });
+  const HistoryScreen({super.key, required this.language});
 
   @override
   State<HistoryScreen> createState() => _HistoryScreenState();
@@ -1335,7 +1626,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(tr(widget.language, 'Verlauf wurde gelöscht', 'History deleted')),
+        content: Text(
+          tr(widget.language, 'Verlauf wurde gelöscht', 'History deleted'),
+        ),
         backgroundColor: cardColor(context),
       ),
     );
@@ -1370,11 +1663,12 @@ class _HistoryScreenState extends State<HistoryScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              tr(widget.language, 'Verlauf deiner letzten Umrechnungen', 'History of your last conversions'),
-              style: TextStyle(
-                color: mutedColor(context),
-                fontSize: 14,
+              tr(
+                widget.language,
+                'Verlauf deiner letzten Umrechnungen',
+                'History of your last conversions',
               ),
+              style: TextStyle(color: mutedColor(context), fontSize: 14),
             ),
 
             const SizedBox(height: 16),
@@ -1394,7 +1688,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     child: TextField(
                       style: TextStyle(color: textColor(context), fontSize: 14),
                       decoration: InputDecoration(
-                        hintText: tr(widget.language, 'Suche nach Land oder Währung', 'Search country or currency'),
+                        hintText: tr(
+                          widget.language,
+                          'Suche nach Land oder Währung',
+                          'Search country or currency',
+                        ),
                         hintStyle: TextStyle(
                           color: mutedColor(context),
                           fontSize: 14,
@@ -1442,7 +1740,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
               child: items.isEmpty
                   ? Center(
                       child: Text(
-                        tr(widget.language, 'Noch kein Verlauf vorhanden', 'No history yet'),
+                        tr(
+                          widget.language,
+                          'Noch kein Verlauf vorhanden',
+                          'No history yet',
+                        ),
                         style: TextStyle(color: mutedColor(context)),
                       ),
                     )
@@ -1466,7 +1768,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                 width: 40,
                                 height: 40,
                                 decoration: BoxDecoration(
-                                  color: green.withOpacity(0.1),
+                                  color: green.withValues(alpha: 0.1),
                                   borderRadius: BorderRadius.circular(10),
                                 ),
                                 child: Icon(
@@ -1571,10 +1873,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _showMessage(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: cardColor(context),
-      ),
+      SnackBar(content: Text(message), backgroundColor: cardColor(context)),
     );
   }
 
@@ -1613,7 +1912,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       builder: (_) {
         return _OptionSheet(
-          title: tr(widget.language, 'Heimwährung auswählen', 'Choose home currency'),
+          title: tr(
+            widget.language,
+            'Heimwährung auswählen',
+            'Choose home currency',
+          ),
           options: kRates.keys.toList(),
           selected: _homeCurrency,
         );
@@ -1644,7 +1947,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       builder: (_) {
         return _OptionSheet(
-          title: tr(widget.language, 'Schriftgröße auswählen', 'Choose font size'),
+          title: tr(
+            widget.language,
+            'Schriftgröße auswählen',
+            'Choose font size',
+          ),
           options: const ['Klein', 'Standard', 'Groß'],
           selected: _fontSize,
         );
@@ -1667,9 +1974,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _cacheSize = 0;
     });
 
-    _showMessage(
-      tr(widget.language, 'Cache wurde geleert', 'Cache cleared'),
-    );
+    _showMessage(tr(widget.language, 'Cache wurde geleert', 'Cache cleared'));
   }
 
   @override
@@ -1747,11 +2052,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                     _showMessage(
                       value
-                          ? tr(widget.language, 'Dunkelmodus aktiviert', 'Dark mode enabled')
-                          : tr(widget.language, 'Hellmodus aktiviert', 'Light mode enabled'),
+                          ? tr(
+                              widget.language,
+                              'Dunkelmodus aktiviert',
+                              'Dark mode enabled',
+                            )
+                          : tr(
+                              widget.language,
+                              'Hellmodus aktiviert',
+                              'Light mode enabled',
+                            ),
                     );
                   },
-                  activeColor: greenColor(context),
+                  activeThumbColor: greenColor(context),
                 ),
               ),
               _SettingsTile(
@@ -1783,11 +2096,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                     _showMessage(
                       value
-                          ? tr(widget.language, 'Offline-Modus aktiviert', 'Offline mode enabled')
-                          : tr(widget.language, 'Offline-Modus deaktiviert', 'Offline mode disabled'),
+                          ? tr(
+                              widget.language,
+                              'Offline-Modus aktiviert',
+                              'Offline mode enabled',
+                            )
+                          : tr(
+                              widget.language,
+                              'Offline-Modus deaktiviert',
+                              'Offline mode disabled',
+                            ),
                     );
                   },
-                  activeColor: greenColor(context),
+                  activeThumbColor: greenColor(context),
                 ),
               ),
               _SettingsTile(
@@ -1865,9 +2186,7 @@ class _OptionSheet extends StatelessWidget {
                   fontWeight: active ? FontWeight.bold : FontWeight.normal,
                 ),
               ),
-              trailing: active
-                  ? Icon(Icons.check_circle, color: green)
-                  : null,
+              trailing: active ? Icon(Icons.check_circle, color: green) : null,
               onTap: () => Navigator.pop(context, option),
             );
           }),
@@ -1881,10 +2200,7 @@ class _SettingsSection extends StatelessWidget {
   final String title;
   final List<Widget> items;
 
-  const _SettingsSection({
-    required this.title,
-    required this.items,
-  });
+  const _SettingsSection({required this.title, required this.items});
 
   @override
   Widget build(BuildContext context) {
@@ -1949,11 +2265,7 @@ class _SettingsTile extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListTile(
       onTap: onTap,
-      leading: Icon(
-        icon,
-        color: greenColor(context),
-        size: 20,
-      ),
+      leading: Icon(icon, color: greenColor(context), size: 20),
       title: Text(
         label,
         style: TextStyle(

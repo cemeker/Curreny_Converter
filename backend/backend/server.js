@@ -8,6 +8,20 @@ app.use(cors());
 
 const API_URL =
   "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json";
+const SOURCE = "fawazahmed0/currency-api";
+
+function buildRatesResponse(data) {
+  const updatedAt = data.date
+    ? new Date(`${data.date}T00:00:00.000Z`).toISOString()
+    : new Date().toISOString();
+
+  return {
+    base: "EUR",
+    rates: data.eur,
+    updatedAt,
+    source: SOURCE,
+  };
+}
 
 app.get("/convert", async (req, res) => {
   try {
@@ -26,6 +40,10 @@ app.get("/convert", async (req, res) => {
       to,
       rate,
       result,
+      updatedAt: data.date
+        ? new Date(`${data.date}T00:00:00.000Z`).toISOString()
+        : new Date().toISOString(),
+      source: SOURCE,
     });
 
   } catch (error) {
@@ -38,7 +56,7 @@ app.get("/rates", async (req, res) => {
     const response = await fetch(API_URL);
     const data = await response.json();
 
-    res.json(data.eur);
+    res.json(buildRatesResponse(data));
   } catch (error) {
     res.status(500).json({ error: "Fehler beim Abrufen der Kurse" });
   }
