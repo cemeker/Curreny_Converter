@@ -1,5 +1,3 @@
-final DateTime kLocalRatesUpdatedAt = DateTime.utc(2026, 6, 15);
-
 class ExchangeRatesData {
   final String base;
   final Map<String, double> rates;
@@ -21,7 +19,7 @@ class ExchangeRatesData {
     return ExchangeRatesData(
       base: 'EUR',
       rates: Map.unmodifiable(fallbackRates),
-      updatedAt: kLocalRatesUpdatedAt,
+      updatedAt: DateTime.now(), // Kein hartkodiertes Datum mehr
       source: 'Lokale Kurse',
       isFallback: true,
       hasLocalFallbackValues: true,
@@ -35,11 +33,7 @@ class ExchangeRatesData {
   double pairRate(String from, String to) {
     final fromRate = rate(from);
     final toRate = rate(to);
-
-    if (fromRate == 0 || toRate == 0) {
-      return 0;
-    }
-
+    if (fromRate == 0 || toRate == 0) return 0;
     return toRate / fromRate;
   }
 
