@@ -505,8 +505,21 @@ class _MainScreenState extends State<MainScreen> {
     _loadRates();
   }
 
+  @override
+  void didUpdateWidget(MainScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Kurse neu laden wenn Offline-Modus umgeschaltet wird
+    if (oldWidget.offlineMode != widget.offlineMode) {
+      setState(() => _ratesLoading = true);
+      _loadRates();
+    }
+  }
+
   Future<void> _loadRates() async {
-    final ratesData = await _exchangeRateService.fetchRates(kRates);
+    final ratesData = await _exchangeRateService.fetchRates(
+      kRates,
+      offlineMode: widget.offlineMode,
+    );
 
     if (!mounted) return;
 
@@ -624,7 +637,7 @@ class _MainScreenState extends State<MainScreen> {
         key: _converterKey,
         language: widget.language,
         homeCurrency: widget.homeCurrency,
-        offlineMode: widget.offlineMode, // Offline-Status wird übergeben!
+        offlineMode: widget.offlineMode,
         ratesData: _ratesData,
         ratesLoading: _ratesLoading,
         onCalculationFinished: _addHistoryItem,
@@ -826,7 +839,6 @@ class _ConverterScreenState extends State<ConverterScreen> {
       return 0;
     }
 
-    // Hier übergeben wir den Offline-Status an die API
     final ergebnis = widget.ratesData.convert(amount, _from, _to);
 
     if (!mounted || currentRequestId != _requestId) {
@@ -840,7 +852,6 @@ class _ConverterScreenState extends State<ConverterScreen> {
 
       return ergebnis;
     } else {
-      // Absoluter Fallback: Wenn Cache leer UND Internet weg ist
       final fallbackRate = widget.ratesData.pairRate(_from, _to);
       setState(() {
         _apiRate = fallbackRate;
@@ -1699,7 +1710,6 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
       widget.onAdd(result.$1, result.$2);
 
-      // Hier SnackBars anzeigen ohne sie vorher zu löschen
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Row(
@@ -2371,13 +2381,10 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  int _cacheSize = 234;
-
   void _showMessage(
     String message, {
     IconData icon = Icons.check_circle_outline,
   }) {
-    // Hier löschen wir die SnackBars NICHT mehr, damit sie sich sauber anreihen!
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Row(
@@ -2496,10 +2503,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await prefs.clear();
 
     widget.onClearData();
-
-    setState(() {
-      _cacheSize = 0;
-    });
 
     _showMessage(
       tr(
@@ -2627,7 +2630,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 trailing: Switch(
                   value: widget.offlineMode,
                   onChanged: (value) {
-                    // Hier geben wir die Änderung direkt weiter!
                     widget.onOfflineModeChanged(value);
 
                     _showMessage(
@@ -2654,12 +2656,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 icon: Icons.cleaning_services_outlined,
                 label: tr(widget.language, 'Cache leeren', 'Clear cache'),
                 onTap: _clearCache,
-                trailing: Text(
-                  _cacheSize == 0
-                      ? tr(widget.language, 'Leer ›', 'Empty ›')
-                      : '$_cacheSize KB ›',
-                  style: TextStyle(color: mutedColor(context), fontSize: 12),
-                ),
+                trailing: const SizedBox.shrink(), // HIER wurde der Pfeil komplett entfernt!
               ),
             ],
           ),
